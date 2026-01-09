@@ -1,0 +1,1016 @@
+import type { Express, RequestHandler } from "express";
+import type { Server } from "http";
+import { Server as SocketIOServer } from "socket.io";
+import { storage } from "./storage";
+import { api } from "@shared/routes";
+import { z } from "zod";
+import { setupAuth, registerAuthRoutes, isPinAuthenticated, requirePermission, checkRateLimit, recordFailedAttempt, clearAttempts } from "./replit_integrations/auth";
+import { vapidPublicKey, sendPushNotification } from "./push";
+import { db, schema } from "./db";
+import { eq } from "drizzle-orm";
+import { insertAdminRoleSchema, ROLE_PERMISSIONS } from "@shared/schema";
+import bcrypt from "bcryptjs";
+
+let io: SocketIOServer;
+
+export function getIO() {
+  return io;
+}
+
+export async function registerRoutes(
+  httpServer: Server,
+  app: Express
+): Promise<Server> {
+  // Setup Socket.IO
+  io = new SocketIOServer(httpServer, {
+    cors: {
+      origin: "*",
+      methods: ["GET", "POST"]
+    }
+  });
+
+  io.on("connection", (socket) => {
+    console.log("Client connected:", socket.id);
+    socket.on("disconnect", () => {
+      console.log("Client disconnected:", socket.id);
+    });
+  });
+
+  // Setup Auth
+  await setupAuth(app);
+  registerAuthRoutes(app);
+
+  // === API ROUTES ===
+
+  // Health check for Koyeb (public)
+  app.get("/api/health", (_req, res) => {
+    res.json({ status: "ok", timestamp: new Date().toISOString() });
+  });
+
+  // Appointments - protected routes
+  app.get(api.appointments.list.path, isPinAuthenticated, async (req, res) => {
+    const { date } = z.object({ date: z.string().optional() }).parse(req.query);
+    const items = await storage.getAppointments(date);
+    res.json(items);
+  });
+
+  // Get all appointments (for salaries calculation)
+  app.get("/api/appointments/all", isPinAuthenticated, async (req, res) => {
+    const items = await storage.getAppointments();
+    res.json(items);
+  });
+
+  app.post(api.appointments.create.path, isPinAuthenticated, requirePermission("manage_appointments"), async (req, res) => {
+    try {
+      const input = api.appointments.create.input.parse(req.body);
+      const item = await storage.createAppointment(input);
+      
+      // Emit real-time notification for new booking (only unpaid reservations)
+      if (!item.paid) {
+        io.emit("booking:created", item);
+      }
+      
+      // Send push notification for new appointment
+      const clientName = item.client || "Client";
+      const serviceName = item.service || "RDV";
+      sendPushNotification(
+        "Nouveau RDV",
+        `${clientName} - ${serviceName} (${item.startTime}) - ${item.staff}`,
+        `/planning?date=${item.date}`
+      ).catch(console.error);
+      
+      res.status(201).json(item);
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return res.status(400).json({ message: err.errors[0].message });
+      }
+      throw err;
+    }
+  });
+
+  app.put(api.appointments.update.path, isPinAuthenticated, requirePermission("manage_appointments"), async (req, res) => {
+    try {
+      const input = api.appointments.update.input.parse(req.body);
+      
+      const oldAppointment = await storage.getAppointment(Number(req.params.id));
+      const item = await storage.updateAppointment(Number(req.params.id), input);
+      
+      if (item.paid && oldAppointment && !oldAppointment.paid) {
+        const service = await storage.getServiceByName(item.service);
+        if (service?.linkedProductId) {
+          const product = await storage.getProducts().then(prods => prods.find(p => p.id === service.linkedProductId));
+          if (product && product.quantity > 0) {
+            await storage.updateProductQuantity(product.id, product.quantity - 1);
+          }
+        }
+      }
+      
+      io.emit("appointment:updated", item);
+      if (item.paid) {
+        io.emit("appointment:paid", item);
+      }
+      
+      res.json(item);
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return res.status(400).json({ message: err.errors[0].message });
+      }
+      throw err;
+    }
+  });
+
+  app.delete(api.appointments.delete.path, isPinAuthenticated, requirePermission("manage_appointments"), async (req, res) => {
+    await storage.deleteAppointment(Number(req.params.id));
+    res.status(204).send();
+  });
+
+  // Services - protected routes
+  app.get(api.services.list.path, isPinAuthenticated, async (req, res) => {
+    const items = await storage.getServices();
+    res.json(items);
+  });
+
+  app.post(api.services.create.path, isPinAuthenticated, requirePermission("manage_services"), async (req, res) => {
+    try {
+      const input = api.services.create.input.parse(req.body);
+      const item = await storage.createService(input);
+      res.status(201).json(item);
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return res.status(400).json({ message: err.errors[0].message });
+      }
+      throw err;
+    }
+  });
+
+  app.patch("/api/services/:id", isPinAuthenticated, requirePermission("manage_services"), async (req, res) => {
+    try {
+      const item = await storage.updateService(Number(req.params.id), req.body);
+      res.json(item);
+    } catch (err) {
+      res.status(400).json({ message: "Update failed" });
+    }
+  });
+
+  app.delete(api.services.delete.path, isPinAuthenticated, requirePermission("manage_services"), async (req, res) => {
+    await storage.deleteService(Number(req.params.id));
+    res.status(204).send();
+  });
+
+  // Categories - protected routes
+  app.get(api.categories.list.path, isPinAuthenticated, async (req, res) => {
+    const items = await storage.getCategories();
+    res.json(items);
+  });
+
+  app.post(api.categories.create.path, isPinAuthenticated, requirePermission("manage_services"), async (req, res) => {
+    try {
+      const input = api.categories.create.input.parse(req.body);
+      const item = await storage.createCategory(input);
+      res.status(201).json(item);
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return res.status(400).json({ message: err.errors[0].message });
+      }
+      throw err;
+    }
+  });
+
+  app.patch("/api/categories/:id", isPinAuthenticated, requirePermission("manage_services"), async (req, res) => {
+    try {
+      const item = await storage.updateCategory(Number(req.params.id), req.body);
+      res.json(item);
+    } catch (err) {
+      res.status(400).json({ message: "Update failed" });
+    }
+  });
+
+  app.delete("/api/categories/:id", isPinAuthenticated, requirePermission("manage_services"), async (req, res) => {
+    await storage.deleteCategory(Number(req.params.id));
+    res.status(204).send();
+  });
+
+  // Staff - protected routes
+  app.get(api.staff.list.path, isPinAuthenticated, async (req, res) => {
+    const items = await storage.getStaff();
+    res.json(items);
+  });
+
+  app.post("/api/staff", isPinAuthenticated, requirePermission("manage_staff"), async (req, res) => {
+    const item = await storage.createStaff(req.body);
+    res.status(201).json(item);
+  });
+
+  app.patch("/api/staff/:id", isPinAuthenticated, requirePermission("manage_staff"), async (req, res) => {
+    const item = await storage.updateStaff(Number(req.params.id), req.body);
+    res.json(item);
+  });
+
+  app.delete("/api/staff/:id", isPinAuthenticated, requirePermission("manage_staff"), async (req, res) => {
+    await storage.deleteStaff(Number(req.params.id));
+    res.status(204).send();
+  });
+
+  // Products/Inventory - protected routes
+  app.get("/api/products", isPinAuthenticated, async (_req, res) => {
+    const products = await storage.getProducts();
+    res.json(products);
+  });
+
+  app.get("/api/products/low-stock", isPinAuthenticated, async (_req, res) => {
+    const items = await storage.getLowStockProducts();
+    res.json(items);
+  });
+
+  app.get("/api/products/by-name/:name", isPinAuthenticated, async (req, res) => {
+    const product = await storage.getProductByName(req.params.name);
+    if (!product) return res.status(404).json({ message: "Product not found" });
+    res.json(product);
+  });
+
+  app.post("/api/products", isPinAuthenticated, requirePermission("manage_inventory"), async (req, res) => {
+    const item = await storage.createProduct(req.body);
+    res.status(201).json(item);
+  });
+
+  app.patch("/api/products/:id", isPinAuthenticated, requirePermission("manage_inventory"), async (req, res) => {
+    const item = await storage.updateProduct(Number(req.params.id), req.body);
+    res.json(item);
+  });
+
+  app.delete("/api/products/:id", isPinAuthenticated, requirePermission("manage_inventory"), async (req, res) => {
+    await storage.deleteProduct(Number(req.params.id));
+    res.status(204).send();
+  });
+
+  app.get("/api/products/:id", isPinAuthenticated, async (req, res) => {
+    const product = await storage.getProducts().then(prods => prods.find(p => p.id === parseInt(req.params.id)));
+    if (!product) return res.status(404).json({ message: "Product not found" });
+    res.json(product);
+  });
+
+  app.patch("/api/products/:id/quantity", isPinAuthenticated, requirePermission("manage_inventory"), async (req, res) => {
+    const { quantity } = req.body;
+    if (typeof quantity !== "number") return res.status(400).json({ message: "Invalid quantity" });
+    try {
+      const updated = await storage.updateProductQuantity(parseInt(req.params.id), quantity);
+      res.json(updated);
+    } catch (e) {
+      res.status(404).json({ message: "Product not found" });
+    }
+  });
+
+  // Expenses - protected routes
+  app.get("/api/charges", isPinAuthenticated, async (_req, res) => {
+    try {
+      const items = await storage.getCharges();
+      res.json(items);
+    } catch (err) {
+      console.error("Error fetching charges:", err);
+      res.status(500).json({ message: "Failed to fetch charges" });
+    }
+  });
+
+  app.post("/api/charges", isPinAuthenticated, requirePermission("manage_expenses"), async (req, res) => {
+    try {
+      const item = await storage.createCharge(req.body);
+      res.status(201).json(item);
+    } catch (err) {
+      console.error("Error creating charge:", err);
+      res.status(400).json({ message: "Failed to create charge" });
+    }
+  });
+
+  app.delete("/api/charges/:id", isPinAuthenticated, requirePermission("manage_expenses"), async (req, res) => {
+    try {
+      await storage.deleteCharge(Number(req.params.id));
+      res.status(204).send();
+    } catch (err) {
+      console.error("Error deleting charge:", err);
+      res.status(500).json({ message: "Failed to delete charge" });
+    }
+  });
+
+  // Staff Deductions - protected routes
+  app.get("/api/staff-deductions", isPinAuthenticated, async (_req, res) => {
+    try {
+      const items = await storage.getStaffDeductions();
+      res.json(items);
+    } catch (err) {
+      res.status(500).json({ message: "Failed to fetch deductions" });
+    }
+  });
+
+  app.post("/api/staff-deductions", isPinAuthenticated, requirePermission("manage_salaries"), async (req, res) => {
+    try {
+      const item = await storage.createStaffDeduction(req.body);
+      res.status(201).json(item);
+    } catch (err) {
+      res.status(400).json({ message: "Failed to create deduction" });
+    }
+  });
+
+  app.delete("/api/staff-deductions/:id", isPinAuthenticated, requirePermission("manage_salaries"), async (req, res) => {
+    try {
+      await storage.deleteStaffDeduction(Number(req.params.id));
+      res.status(204).send();
+    } catch (err) {
+      res.status(500).json({ message: "Failed to delete deduction" });
+    }
+  });
+
+  // Clients - protected routes
+  app.get("/api/clients", isPinAuthenticated, async (_req, res) => {
+    const items = await storage.getClients();
+    res.json(items);
+  });
+
+  app.get("/api/clients/:id", isPinAuthenticated, async (req, res) => {
+    const client = await storage.getClient(Number(req.params.id));
+    if (!client) return res.status(404).json({ message: "Client not found" });
+    res.json(client);
+  });
+
+  app.get("/api/clients/:id/appointments", isPinAuthenticated, async (req, res) => {
+    const appointments = await storage.getClientAppointments(Number(req.params.id));
+    res.json(appointments);
+  });
+
+  app.post("/api/clients", isPinAuthenticated, requirePermission("manage_clients"), async (req, res) => {
+    try {
+      const item = await storage.createClient(req.body);
+      res.status(201).json(item);
+    } catch (err) {
+      res.status(400).json({ message: "Failed to create client" });
+    }
+  });
+
+  app.patch("/api/clients/:id", isPinAuthenticated, requirePermission("manage_clients"), async (req, res) => {
+    try {
+      const item = await storage.updateClient(Number(req.params.id), req.body);
+      res.json(item);
+    } catch (err) {
+      res.status(400).json({ message: "Update failed" });
+    }
+  });
+
+  app.patch("/api/clients/:id/loyalty", isPinAuthenticated, requirePermission("manage_clients"), async (req, res) => {
+    try {
+      const { points, spent } = req.body;
+      const item = await storage.updateClientLoyalty(Number(req.params.id), points, spent);
+      res.json(item);
+    } catch (err) {
+      res.status(400).json({ message: "Update failed" });
+    }
+  });
+
+  app.delete("/api/clients/:id", isPinAuthenticated, requirePermission("manage_clients"), async (req, res) => {
+    await storage.deleteClient(Number(req.params.id));
+    res.status(204).send();
+  });
+
+  // Expense Categories - protected routes
+  app.get("/api/expense-categories", isPinAuthenticated, async (_req, res) => {
+    try {
+      const items = await storage.getExpenseCategories();
+      res.json(items);
+    } catch (err) {
+      res.status(500).json({ message: "Failed to fetch categories" });
+    }
+  });
+
+  app.post("/api/expense-categories", isPinAuthenticated, requirePermission("manage_expenses"), async (req, res) => {
+    try {
+      const item = await storage.createExpenseCategory(req.body);
+      res.status(201).json(item);
+    } catch (err) {
+      res.status(400).json({ message: "Failed to create category" });
+    }
+  });
+
+  app.delete("/api/expense-categories/:id", isPinAuthenticated, requirePermission("manage_expenses"), async (req, res) => {
+    try {
+      await storage.deleteExpenseCategory(Number(req.params.id));
+      res.status(204).send();
+    } catch (err) {
+      res.status(500).json({ message: "Failed to delete category" });
+    }
+  });
+
+  // Loyalty Redemptions - protected routes
+  app.get("/api/loyalty-redemptions", isPinAuthenticated, async (req, res) => {
+    const clientId = req.query.clientId ? Number(req.query.clientId) : undefined;
+    const items = await storage.getLoyaltyRedemptions(clientId);
+    res.json(items);
+  });
+
+  app.post("/api/loyalty-redemptions", isPinAuthenticated, requirePermission("manage_clients"), async (req, res) => {
+    try {
+      const item = await storage.createLoyaltyRedemption(req.body);
+      res.status(201).json(item);
+    } catch (err) {
+      res.status(400).json({ message: "Failed to redeem points" });
+    }
+  });
+
+  // Staff Performance - protected routes
+  app.get("/api/staff-performance/:staffName", isPinAuthenticated, async (req, res) => {
+    try {
+      const { startDate, endDate } = z.object({
+        startDate: z.string(),
+        endDate: z.string(),
+      }).parse(req.query);
+      
+      const performance = await storage.getStaffPerformance(
+        req.params.staffName,
+        startDate,
+        endDate
+      );
+      res.json(performance);
+    } catch (err) {
+      res.status(400).json({ message: "Invalid parameters" });
+    }
+  });
+
+  // WhatsApp Notifications (SendZen) - protected routes
+  app.post("/api/notifications/send", isPinAuthenticated, async (req, res) => {
+    try {
+      const { sendWhatsAppMessage } = await import("./sendzen");
+      const { phone, message } = z.object({
+        phone: z.string(),
+        message: z.string(),
+      }).parse(req.body);
+      
+      const result = await sendWhatsAppMessage(phone, message);
+      
+      if (result.success) {
+        res.json({ success: true, messageId: result.messageId });
+      } else {
+        res.status(500).json({ success: false, error: result.error });
+      }
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post("/api/notifications/appointment-reminder", isPinAuthenticated, async (req, res) => {
+    try {
+      const { sendAppointmentReminder } = await import("./sendzen");
+      const { clientPhone, clientName, appointmentDate, appointmentTime, serviceName } = z.object({
+        clientPhone: z.string(),
+        clientName: z.string(),
+        appointmentDate: z.string(),
+        appointmentTime: z.string(),
+        serviceName: z.string(),
+      }).parse(req.body);
+      
+      const result = await sendAppointmentReminder(clientPhone, clientName, appointmentDate, appointmentTime, serviceName);
+      
+      if (result.success) {
+        res.json({ success: true, messageId: result.messageId });
+      } else {
+        res.status(500).json({ success: false, error: result.error });
+      }
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post("/api/notifications/booking-confirmation", isPinAuthenticated, async (req, res) => {
+    try {
+      const { sendBookingConfirmation } = await import("./sendzen");
+      const { clientPhone, clientName, appointmentDate, appointmentTime, serviceName } = z.object({
+        clientPhone: z.string(),
+        clientName: z.string(),
+        appointmentDate: z.string(),
+        appointmentTime: z.string(),
+        serviceName: z.string(),
+      }).parse(req.body);
+      
+      const result = await sendBookingConfirmation(clientPhone, clientName, appointmentDate, appointmentTime, serviceName);
+      
+      if (result.success) {
+        res.json({ success: true, messageId: result.messageId });
+      } else {
+        res.status(500).json({ success: false, error: result.error });
+      }
+    } catch (err: any) {
+      res.status(400).json({ success: false, error: err.message });
+    }
+  });
+
+  // === Push Notifications ===
+  
+  app.get("/api/push/vapid-public-key", (_req, res) => {
+    console.log("Returning VAPID public key, length:", vapidPublicKey?.length || 0);
+    // Prevent Safari caching
+    res.set({
+      'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+      'Pragma': 'no-cache',
+      'Expires': '0'
+    });
+    res.json({ publicKey: vapidPublicKey });
+  });
+
+  app.post("/api/push/subscribe", async (req, res) => {
+    try {
+      console.log("[Push] Subscribe request received:", JSON.stringify(req.body).substring(0, 200));
+      const { endpoint, keys } = req.body;
+      
+      if (!endpoint || !keys?.p256dh || !keys?.auth) {
+        console.log("[Push] Invalid subscription data");
+        return res.status(400).json({ error: "Invalid subscription" });
+      }
+
+      const s = schema();
+      const existing = await db().select().from(s.pushSubscriptions).where(eq(s.pushSubscriptions.endpoint, endpoint));
+      
+      if (existing.length === 0) {
+        await db().insert(s.pushSubscriptions).values({
+          endpoint,
+          p256dh: keys.p256dh,
+          auth: keys.auth,
+        });
+        console.log("[Push] Subscription saved successfully");
+      } else {
+        console.log("[Push] Subscription already exists");
+      }
+      
+      res.json({ success: true });
+    } catch (err: any) {
+      console.error("[Push] Subscription error:", err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post("/api/push/unsubscribe", async (req, res) => {
+    try {
+      const { endpoint } = req.body;
+      
+      if (!endpoint) {
+        return res.status(400).json({ error: "Invalid endpoint" });
+      }
+      
+      const s = schema();
+      await db().delete(s.pushSubscriptions).where(eq(s.pushSubscriptions.endpoint, endpoint));
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.post("/api/push/test", isPinAuthenticated, async (_req, res) => {
+    try {
+      const results = await sendPushNotification(
+        "PREGA SQUAD",
+        "Les notifications fonctionnent correctement!",
+        "/planning"
+      );
+      res.json({ success: true, results });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // === Admin Roles ===
+  // List admin roles - public (for login screen, PINs are masked)
+  app.get("/api/admin-roles", async (_req, res) => {
+    const roles = await storage.getAdminRoles();
+    const safeRoles = roles.map(r => ({ ...r, pin: r.pin ? "****" : null }));
+    res.json(safeRoles);
+  });
+
+  // Get specific admin role - protected
+  app.get("/api/admin-roles/:id", isPinAuthenticated, requirePermission("admin_settings"), async (req, res) => {
+    const role = await storage.getAdminRole(Number(req.params.id));
+    if (!role) return res.status(404).json({ message: "Admin role not found" });
+    res.json({ ...role, pin: role.pin ? "****" : null });
+  });
+
+  // Create admin role - protected
+  app.post("/api/admin-roles", isPinAuthenticated, requirePermission("admin_settings"), async (req, res) => {
+    try {
+      const input = insertAdminRoleSchema.parse(req.body);
+      const permissions = ROLE_PERMISSIONS[input.role as keyof typeof ROLE_PERMISSIONS] || [];
+      
+      let hashedPin = input.pin;
+      if (input.pin && input.pin.length >= 4) {
+        hashedPin = await bcrypt.hash(input.pin, 10);
+      }
+      
+      const role = await storage.createAdminRole({
+        ...input,
+        pin: hashedPin,
+        permissions: input.permissions && input.permissions.length > 0 ? input.permissions : [...permissions]
+      });
+      
+      const safeRole = { ...role, pin: role.pin ? "****" : null };
+      res.status(201).json(safeRole);
+    } catch (err: any) {
+      if (err instanceof z.ZodError) {
+        return res.status(400).json({ message: err.errors[0].message });
+      }
+      res.status(400).json({ message: err.message || "Failed to create admin role" });
+    }
+  });
+
+  // Update admin role - protected
+  app.patch("/api/admin-roles/:id", isPinAuthenticated, requirePermission("admin_settings"), async (req, res) => {
+    try {
+      const updateData = { ...req.body };
+      
+      // Handle PIN update
+      if (updateData.pin !== undefined) {
+        if (updateData.pin === "" || updateData.pin === null) {
+          // Clear PIN
+          updateData.pin = null;
+        } else if (updateData.pin.length < 4) {
+          // Reject short PINs
+          return res.status(400).json({ message: "PIN must be at least 4 characters" });
+        } else {
+          // Hash valid PIN
+          updateData.pin = await bcrypt.hash(updateData.pin, 10);
+        }
+      }
+      
+      const role = await storage.updateAdminRole(Number(req.params.id), updateData);
+      const safeRole = { ...role, pin: role.pin ? "****" : null };
+      res.json(safeRole);
+    } catch (err: any) {
+      res.status(400).json({ message: err.message || "Update failed" });
+    }
+  });
+
+  // Delete admin role - protected
+  app.delete("/api/admin-roles/:id", isPinAuthenticated, requirePermission("admin_settings"), async (req, res) => {
+    await storage.deleteAdminRole(Number(req.params.id));
+    res.status(204).send();
+  });
+
+  app.post("/api/admin-roles/verify-pin", async (req, res) => {
+    try {
+      const { name, pin } = z.object({
+        name: z.string(),
+        pin: z.string()
+      }).parse(req.body);
+      
+      // Rate limiting by IP + username
+      const identifier = `${req.ip}:${name}`;
+      const rateCheck = checkRateLimit(identifier);
+      
+      if (!rateCheck.allowed) {
+        const lockoutRemaining = Math.ceil((rateCheck.lockoutUntil! - Date.now()) / 1000);
+        return res.status(429).json({ 
+          success: false, 
+          message: `Too many failed attempts. Try again in ${lockoutRemaining} seconds.`,
+          lockoutSeconds: lockoutRemaining
+        });
+      }
+      
+      const role = await storage.getAdminRoleByName(name);
+      if (!role) {
+        recordFailedAttempt(identifier);
+        return res.status(404).json({ success: false, message: "User not found" });
+      }
+      
+      if (!role.pin) {
+        return res.status(401).json({ success: false, message: "No PIN set" });
+      }
+      
+      const isValid = await bcrypt.compare(pin, role.pin);
+      if (!isValid) {
+        recordFailedAttempt(identifier);
+        return res.status(401).json({ 
+          success: false, 
+          message: "Invalid PIN",
+          remainingAttempts: rateCheck.remainingAttempts - 1
+        });
+      }
+      
+      // Clear failed attempts on successful login
+      clearAttempts(identifier);
+      
+      // Store authentication in server session
+      req.session.pinAuth = {
+        userName: role.name,
+        role: role.role,
+        permissions: role.permissions || [],
+        authenticatedAt: Date.now()
+      };
+      
+      res.json({ success: true, role: role.role, permissions: role.permissions });
+    } catch (err: any) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  });
+  
+  // Get current session status
+  app.get("/api/auth/session", (req, res) => {
+    if (req.session?.pinAuth) {
+      res.json({
+        authenticated: true,
+        userName: req.session.pinAuth.userName,
+        role: req.session.pinAuth.role,
+        permissions: req.session.pinAuth.permissions
+      });
+    } else {
+      res.json({ authenticated: false });
+    }
+  });
+  
+  // Logout endpoint
+  app.post("/api/auth/pin-logout", (req, res) => {
+    if (req.session?.pinAuth) {
+      delete req.session.pinAuth;
+    }
+    res.json({ success: true });
+  });
+
+  // Reset PIN with business phone verification
+  app.post("/api/admin-roles/reset-pin", async (req, res) => {
+    try {
+      const { name, businessPhone, newPin } = z.object({
+        name: z.string(),
+        businessPhone: z.string(),
+        newPin: z.string().min(4, "PIN must be at least 4 characters")
+      }).parse(req.body);
+      
+      // Get business settings to verify phone
+      const settings = await storage.getBusinessSettings();
+      if (!settings || !settings.phone) {
+        return res.status(400).json({ success: false, message: "Business phone not configured" });
+      }
+      
+      // Normalize phone numbers for comparison (remove spaces, dashes, etc.)
+      const normalizePhone = (phone: string) => phone.replace(/[\s\-\(\)]/g, "");
+      if (normalizePhone(businessPhone) !== normalizePhone(settings.phone)) {
+        return res.status(401).json({ success: false, message: "Invalid business phone" });
+      }
+      
+      // Find the user
+      const role = await storage.getAdminRoleByName(name);
+      if (!role) {
+        return res.status(404).json({ success: false, message: "User not found" });
+      }
+      
+      // Hash and update the new PIN
+      const hashedPin = await bcrypt.hash(newPin, 10);
+      await storage.updateAdminRole(role.id, { pin: hashedPin });
+      
+      res.json({ success: true, message: "PIN reset successfully" });
+    } catch (err: any) {
+      res.status(400).json({ success: false, message: err.message });
+    }
+  });
+
+  // === Business Settings - protected routes ===
+  app.get("/api/business-settings", isPinAuthenticated, async (_req, res) => {
+    try {
+      const settings = await storage.getBusinessSettings();
+      if (!settings) {
+        return res.json({
+          businessName: "PREGA SQUAD",
+          currency: "MAD",
+          currencySymbol: "DH",
+          openingTime: "09:00",
+          closingTime: "19:00",
+          workingDays: [1, 2, 3, 4, 5, 6]
+        });
+      }
+      res.json(settings);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  app.patch("/api/business-settings", isPinAuthenticated, requirePermission("manage_business_settings"), async (req, res) => {
+    try {
+      const settings = await storage.updateBusinessSettings(req.body);
+      res.json(settings);
+    } catch (err: any) {
+      res.status(400).json({ message: err.message });
+    }
+  });
+
+  // === Data Export - protected routes ===
+  app.get("/api/export/appointments", isPinAuthenticated, requirePermission("export_data"), async (req, res) => {
+    try {
+      const { startDate, endDate } = z.object({
+        startDate: z.string().optional(),
+        endDate: z.string().optional()
+      }).parse(req.query);
+
+      let appointments;
+      if (startDate && endDate) {
+        appointments = await storage.getAppointmentsByDateRange(startDate, endDate);
+      } else {
+        appointments = await storage.getAppointments();
+      }
+      
+      const csv = generateCSV(appointments, [
+        'id', 'date', 'startTime', 'duration', 'client', 'service', 'staff', 'price', 'total', 'paid'
+      ]);
+      
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename=appointments.csv');
+      res.send(csv);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  app.get("/api/export/clients", isPinAuthenticated, requirePermission("export_data"), async (_req, res) => {
+    try {
+      const clients = await storage.getClients();
+      const csv = generateCSV(clients, [
+        'id', 'name', 'phone', 'email', 'birthday', 'loyaltyPoints', 'totalVisits', 'totalSpent', 'createdAt'
+      ]);
+      
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename=clients.csv');
+      res.send(csv);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  app.get("/api/export/services", isPinAuthenticated, requirePermission("export_data"), async (_req, res) => {
+    try {
+      const services = await storage.getServices();
+      const csv = generateCSV(services, [
+        'id', 'name', 'price', 'duration', 'category', 'commissionPercent'
+      ]);
+      
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename=services.csv');
+      res.send(csv);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  app.get("/api/export/staff", isPinAuthenticated, requirePermission("export_data"), async (_req, res) => {
+    try {
+      const staffList = await storage.getStaff();
+      const csv = generateCSV(staffList, [
+        'id', 'name', 'phone', 'email', 'baseSalary'
+      ]);
+      
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename=staff.csv');
+      res.send(csv);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  app.get("/api/export/inventory", isPinAuthenticated, requirePermission("export_data"), async (_req, res) => {
+    try {
+      const products = await storage.getProducts();
+      const csv = generateCSV(products, [
+        'id', 'name', 'quantity', 'lowStockThreshold', 'createdAt'
+      ]);
+      
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename=inventory.csv');
+      res.send(csv);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  app.get("/api/export/expenses", isPinAuthenticated, requirePermission("export_data"), async (_req, res) => {
+    try {
+      const charges = await storage.getCharges();
+      const csv = generateCSV(charges, [
+        'id', 'type', 'name', 'amount', 'date', 'createdAt'
+      ]);
+      
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', 'attachment; filename=expenses.csv');
+      res.send(csv);
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  // Seed data if empty
+  await seedDatabase();
+
+  return httpServer;
+}
+
+function generateCSV(data: any[], columns: string[]): string {
+  if (data.length === 0) return columns.join(',') + '\n';
+  
+  const header = columns.join(',');
+  const rows = data.map(item => 
+    columns.map(col => {
+      const value = item[col];
+      if (value === null || value === undefined) return '';
+      if (typeof value === 'string' && (value.includes(',') || value.includes('"') || value.includes('\n'))) {
+        return `"${value.replace(/"/g, '""')}"`;
+      }
+      return String(value);
+    }).join(',')
+  );
+  
+  return [header, ...rows].join('\n');
+}
+
+async function seedDatabase() {
+  const staff = await storage.getStaff();
+  if (staff.length === 0) {
+    await storage.createStaff({ name: "Hayat", color: "#d63384" });
+    await storage.createStaff({ name: "Mehdi", color: "#20c997" });
+    await storage.createStaff({ name: "Nofl", color: "#0d6efd" });
+  }
+
+  const categories = await storage.getCategories();
+  if (categories.length === 0) {
+    await storage.createCategory({ name: "Beauté" });
+    await storage.createCategory({ name: "Coiffure" });
+    await storage.createCategory({ name: "Onglerie" });
+    await storage.createCategory({ name: "Épilation à la Cire" });
+    await storage.createCategory({ name: "Soins du Visage" });
+  }
+
+  const services = await storage.getServices();
+  if (services.length === 0) {
+    // BEAUTE
+    await storage.createService({ name: "Maquillage Simple", price: 100, duration: 30, category: "Beauté" });
+    await storage.createService({ name: "Maquillage et faux-cils", price: 150, duration: 45, category: "Beauté" });
+    await storage.createService({ name: "Maquillage Pro", price: 300, duration: 60, category: "Beauté" });
+    await storage.createService({ name: "Maquillage Fiancé & Marié", price: 600, duration: 90, category: "Beauté" });
+    await storage.createService({ name: "Extension de cils Permanent", price: 350, duration: 90, category: "Beauté" });
+    await storage.createService({ name: "Cils Normaux", price: 50, duration: 30, category: "Beauté" });
+    await storage.createService({ name: "Cils Mèche/Mèche", price: 100, duration: 45, category: "Beauté" });
+    await storage.createService({ name: "Cils Naturel", price: 150, duration: 60, category: "Beauté" });
+    await storage.createService({ name: "Coloration des Sourcils", price: 20, duration: 15, category: "Beauté" });
+
+    // COIFFURE
+    await storage.createService({ name: "Shampoing", price: 20, duration: 15, category: "Coiffure" });
+    await storage.createService({ name: "Brushing", price: 50, duration: 30, category: "Coiffure" });
+    await storage.createService({ name: "Coupe Unique", price: 40, duration: 30, category: "Coiffure" });
+    await storage.createService({ name: "Coupe et Brushing", price: 80, duration: 60, category: "Coiffure" });
+    await storage.createService({ name: "Soin Cheveux", price: 100, duration: 45, category: "Coiffure" });
+    await storage.createService({ name: "Soin Tanino", price: 200, duration: 75, category: "Coiffure" });
+    await storage.createService({ name: "Coloration", price: 250, duration: 90, category: "Coiffure" });
+    await storage.createService({ name: "Mèche", price: 300, duration: 90, category: "Coiffure" });
+    await storage.createService({ name: "Permanent", price: 300, duration: 90, category: "Coiffure" });
+    await storage.createService({ name: "Défrisage", price: 300, duration: 90, category: "Coiffure" });
+    await storage.createService({ name: "Balayage", price: 600, duration: 120, category: "Coiffure" });
+    await storage.createService({ name: "Soin Lissage", price: 600, duration: 120, category: "Coiffure" });
+    await storage.createService({ name: "Tanino Plastie", price: 1000, duration: 180, category: "Coiffure" });
+    await storage.createService({ name: "Chignon", price: 150, duration: 60, category: "Coiffure" });
+    await storage.createService({ name: "Chignon marié", price: 600, duration: 120, category: "Coiffure" });
+
+    // ONGLERIE
+    await storage.createService({ name: "Manicure Simple", price: 50, duration: 30, category: "Onglerie" });
+    await storage.createService({ name: "Manicure + vernis permanent", price: 150, duration: 60, category: "Onglerie" });
+    await storage.createService({ name: "Pose vernis simple", price: 30, duration: 20, category: "Onglerie" });
+    await storage.createService({ name: "Pédicure simple", price: 100, duration: 45, category: "Onglerie" });
+    await storage.createService({ name: "Pédicure + vernis permanent", price: 200, duration: 75, category: "Onglerie" });
+    await storage.createService({ name: "SPA Manicure", price: 80, duration: 45, category: "Onglerie" });
+    await storage.createService({ name: "SPA Pédicure", price: 150, duration: 60, category: "Onglerie" });
+    await storage.createService({ name: "Soin Paraffine", price: 40, duration: 30, category: "Onglerie" });
+    await storage.createService({ name: "Dépose vernis permanent", price: 40, duration: 20, category: "Onglerie" });
+    await storage.createService({ name: "Dépose Gel ou Résine", price: 80, duration: 30, category: "Onglerie" });
+    await storage.createService({ name: "Ongle Normale", price: 100, duration: 45, category: "Onglerie" });
+    await storage.createService({ name: "Ongle en Gel", price: 300, duration: 90, category: "Onglerie" });
+    await storage.createService({ name: "Pose vernis permanent", price: 100, duration: 45, category: "Onglerie" });
+    await storage.createService({ name: "Remplissage", price: 150, duration: 60, category: "Onglerie" });
+    await storage.createService({ name: "Baby boomer ou French", price: 50, duration: 30, category: "Onglerie" });
+
+    // ÉPILATION À LA CIRE
+    await storage.createService({ name: "Sourcils", price: 30, duration: 15, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Duvet", price: 20, duration: 10, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Menton", price: 20, duration: 10, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Visage", price: 70, duration: 30, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Aisselles", price: 30, duration: 15, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Avant-Bras", price: 50, duration: 20, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Bras Complet", price: 80, duration: 30, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Ventre", price: 60, duration: 20, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Bord Maillot", price: 50, duration: 20, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Maillot Brésilien", price: 100, duration: 30, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Maillot Complet", price: 120, duration: 45, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Demi-Jambe", price: 60, duration: 30, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Jambe Complet", price: 100, duration: 45, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Dos", price: 100, duration: 30, category: "Épilation à la Cire" });
+    await storage.createService({ name: "Cire Complet", price: 380, duration: 120, category: "Épilation à la Cire" });
+
+    // SOINS DU VISAGE
+    await storage.createService({ name: "Gommage + Masque", price: 100, duration: 30, category: "Soins du Visage" });
+    await storage.createService({ name: "Mini soin de Visage", price: 150, duration: 30, category: "Soins du Visage" });
+    await storage.createService({ name: "Soin Classique", price: 200, duration: 45, category: "Soins du Visage" });
+    await storage.createService({ name: "Soin Eclaircissant", price: 300, duration: 60, category: "Soins du Visage" });
+    await storage.createService({ name: "Soin Hydratant", price: 300, duration: 60, category: "Soins du Visage" });
+    await storage.createService({ name: "Soin Hydrafaciale", price: 450, duration: 90, category: "Soins du Visage" });
+  }
+
+  const prods = await storage.getProducts();
+  if (prods.length === 0) {
+    await storage.createProduct({ name: "Lissage Protéine", quantity: 10 });
+    await storage.createProduct({ name: "Color Blond", quantity: 5 });
+  }
+}

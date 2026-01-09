@@ -1,0 +1,665 @@
+import { useState, useEffect } from "react";
+import { useQuery, useMutation } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import { queryClient, apiRequest } from "@/lib/queryClient";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Badge } from "@/components/ui/badge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Checkbox } from "@/components/ui/checkbox";
+import { useToast } from "@/hooks/use-toast";
+import { 
+  UserPlus, Users, Shield, Download, FileSpreadsheet, 
+  Trash2, Edit, Calendar, User, Briefcase, Package, 
+  CreditCard, Building2, Clock, Save
+} from "lucide-react";
+
+interface AdminRole {
+  id: number;
+  name: string;
+  role: string;
+  pin: string | null;
+  permissions: string[];
+  createdAt: string;
+}
+
+interface BusinessSettings {
+  id?: number;
+  businessName: string;
+  logo?: string | null;
+  address?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  currency: string;
+  currencySymbol: string;
+  openingTime: string;
+  closingTime: string;
+  workingDays: number[];
+}
+
+const ROLE_LABELS: Record<string, { label: string, color: string }> = {
+  owner: { label: "Owner", color: "bg-red-500" },
+  manager: { label: "Manager", color: "bg-blue-500" },
+  receptionist: { label: "Receptionist", color: "bg-green-500" }
+};
+
+const ALL_PERMISSIONS = [
+  { key: "view_home", labelKey: "permissions.viewHome", icon: "Home" },
+  { key: "view_planning", labelKey: "permissions.viewPlanning", icon: "Calendar" },
+  { key: "manage_appointments", labelKey: "permissions.manageAppointments", icon: "Calendar" },
+  { key: "edit_cardboard", labelKey: "permissions.editCardboard", icon: "Layout" },
+  { key: "view_services", labelKey: "permissions.viewServices", icon: "Scissors" },
+  { key: "manage_services", labelKey: "permissions.manageServices", icon: "Scissors" },
+  { key: "view_clients", labelKey: "permissions.viewClients", icon: "Users" },
+  { key: "manage_clients", labelKey: "permissions.manageClients", icon: "Users" },
+  { key: "view_inventory", labelKey: "permissions.viewInventory", icon: "Package" },
+  { key: "manage_inventory", labelKey: "permissions.manageInventory", icon: "Package" },
+  { key: "view_expenses", labelKey: "permissions.viewExpenses", icon: "Wallet" },
+  { key: "manage_expenses", labelKey: "permissions.manageExpenses", icon: "Wallet" },
+  { key: "view_salaries", labelKey: "permissions.viewSalaries", icon: "DollarSign" },
+  { key: "manage_salaries", labelKey: "permissions.manageSalaries", icon: "DollarSign" },
+  { key: "view_staff_performance", labelKey: "permissions.viewStaffPerformance", icon: "TrendingUp" },
+  { key: "view_reports", labelKey: "permissions.viewReports", icon: "BarChart" },
+  { key: "admin_settings", labelKey: "permissions.adminSettings", icon: "Settings" },
+  { key: "export_data", labelKey: "permissions.exportData", icon: "Download" },
+];
+
+const DAYS_OF_WEEK = [
+  { value: 0, label: "sunday" },
+  { value: 1, label: "monday" },
+  { value: 2, label: "tuesday" },
+  { value: 3, label: "wednesday" },
+  { value: 4, label: "thursday" },
+  { value: 5, label: "friday" },
+  { value: 6, label: "saturday" }
+];
+
+export default function AdminSettings() {
+  const { t } = useTranslation();
+  const { toast } = useToast();
+  const [isDialogOpen, setIsDialogOpen] = useState(false);
+  const [editingRole, setEditingRole] = useState<AdminRole | null>(null);
+  const [formData, setFormData] = useState({
+    name: "",
+    role: "receptionist",
+    pin: "",
+    permissions: [] as string[]
+  });
+  const [businessForm, setBusinessForm] = useState<BusinessSettings>({
+    businessName: "PREGA SQUAD",
+    currency: "MAD",
+    currencySymbol: "DH",
+    openingTime: "09:00",
+    closingTime: "19:00",
+    workingDays: [1, 2, 3, 4, 5, 6]
+  });
+
+  const { data: adminRoles = [], isLoading } = useQuery<AdminRole[]>({
+    queryKey: ["/api/admin-roles"],
+    queryFn: async () => {
+      const res = await fetch("/api/admin-roles");
+      return res.json();
+    }
+  });
+
+  const { data: businessSettings, isLoading: isLoadingBusiness } = useQuery<BusinessSettings>({
+    queryKey: ["/api/business-settings"],
+    queryFn: async () => {
+      const res = await fetch("/api/business-settings");
+      return res.json();
+    }
+  });
+
+  // Update business form when data loads
+  useEffect(() => {
+    if (businessSettings) {
+      setBusinessForm(businessSettings);
+    }
+  }, [businessSettings]);
+
+  const createMutation = useMutation({
+    mutationFn: async (data: typeof formData) => {
+      const res = await apiRequest("POST", "/api/admin-roles", data);
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin-roles"] });
+      setIsDialogOpen(false);
+      resetForm();
+      toast({ title: t("admin.userAdded") });
+    },
+    onError: (err: any) => {
+      toast({ title: t("common.error"), description: err.message, variant: "destructive" });
+    }
+  });
+
+  const updateMutation = useMutation({
+    mutationFn: async ({ id, data }: { id: number, data: Partial<typeof formData> }) => {
+      const res = await apiRequest("PATCH", `/api/admin-roles/${id}`, data);
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin-roles"] });
+      setIsDialogOpen(false);
+      setEditingRole(null);
+      resetForm();
+      toast({ title: t("admin.userUpdated") });
+    },
+    onError: (err: any) => {
+      toast({ title: t("common.error"), description: err.message, variant: "destructive" });
+    }
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: async (id: number) => {
+      await apiRequest("DELETE", `/api/admin-roles/${id}`);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin-roles"] });
+      toast({ title: t("admin.userDeleted") });
+    }
+  });
+
+  const businessMutation = useMutation({
+    mutationFn: async (data: Partial<BusinessSettings>) => {
+      const res = await apiRequest("PATCH", "/api/business-settings", data);
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/business-settings"] });
+      toast({ title: t("admin.settingsSaved") });
+    },
+    onError: (err: any) => {
+      toast({ title: t("common.error"), description: err.message, variant: "destructive" });
+    }
+  });
+
+  const handleBusinessSave = (e: React.FormEvent) => {
+    e.preventDefault();
+    businessMutation.mutate(businessForm);
+  };
+
+  const toggleWorkingDay = (day: number) => {
+    setBusinessForm(prev => {
+      const workingDays = prev.workingDays || [];
+      return {
+        ...prev,
+        workingDays: workingDays.includes(day)
+          ? workingDays.filter(d => d !== day)
+          : [...workingDays, day].sort((a, b) => a - b)
+      };
+    });
+  };
+
+  const resetForm = () => {
+    setFormData({ name: "", role: "receptionist", pin: "", permissions: [] });
+  };
+
+  const togglePermission = (permission: string) => {
+    setFormData(prev => ({
+      ...prev,
+      permissions: prev.permissions.includes(permission)
+        ? prev.permissions.filter(p => p !== permission)
+        : [...prev.permissions, permission]
+    }));
+  };
+
+  const selectAllPermissions = () => {
+    setFormData(prev => ({
+      ...prev,
+      permissions: ALL_PERMISSIONS.map(p => p.key)
+    }));
+  };
+
+  const clearAllPermissions = () => {
+    setFormData(prev => ({
+      ...prev,
+      permissions: []
+    }));
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (editingRole) {
+      updateMutation.mutate({ id: editingRole.id, data: formData });
+    } else {
+      createMutation.mutate(formData);
+    }
+  };
+
+  const handleEdit = (role: AdminRole) => {
+    setEditingRole(role);
+    setFormData({
+      name: role.name,
+      role: role.role,
+      pin: role.pin || "",
+      permissions: role.permissions || []
+    });
+    setIsDialogOpen(true);
+  };
+
+  const handleExport = async (type: string) => {
+    try {
+      const response = await fetch(`/api/export/${type}`);
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${type}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+      toast({ title: t("admin.exportSuccess") });
+    } catch (err) {
+      toast({ title: t("common.error"), variant: "destructive" });
+    }
+  };
+
+  const exportOptions = [
+    { key: "appointments", icon: Calendar, label: t("admin.exportAppointments") },
+    { key: "clients", icon: User, label: t("admin.exportClients") },
+    { key: "services", icon: Briefcase, label: t("admin.exportServices") },
+    { key: "staff", icon: Users, label: t("admin.exportStaff") },
+    { key: "inventory", icon: Package, label: t("admin.exportInventory") },
+    { key: "expenses", icon: CreditCard, label: t("admin.exportExpenses") }
+  ];
+
+  return (
+    <div className="space-y-6 p-2 md:p-4">
+      <div className="flex flex-col gap-2">
+        <h1 className="text-2xl md:text-3xl font-bold font-display flex items-center gap-2">
+          <Shield className="w-6 h-6 md:w-8 md:h-8" />
+          {t("admin.title")}
+        </h1>
+        <p className="text-muted-foreground">{t("admin.description")}</p>
+      </div>
+
+      <Tabs defaultValue="business" className="w-full">
+        <TabsList className="grid w-full grid-cols-3 max-w-lg">
+          <TabsTrigger value="business" className="gap-2">
+            <Building2 className="w-4 h-4" />
+            {t("admin.business")}
+          </TabsTrigger>
+          <TabsTrigger value="users" className="gap-2">
+            <Users className="w-4 h-4" />
+            {t("admin.users")}
+          </TabsTrigger>
+          <TabsTrigger value="export" className="gap-2">
+            <Download className="w-4 h-4" />
+            {t("admin.export")}
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="business" className="space-y-4 mt-4">
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Building2 className="w-5 h-5" />
+                {t("admin.businessSettings")}
+              </CardTitle>
+              <CardDescription>{t("admin.businessSettingsDesc")}</CardDescription>
+            </CardHeader>
+            <CardContent>
+              {isLoadingBusiness ? (
+                <p className="text-center py-4 text-muted-foreground">{t("common.loading")}</p>
+              ) : (
+                <form onSubmit={handleBusinessSave} className="space-y-6">
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <div className="space-y-2">
+                      <Label>{t("admin.businessName")}</Label>
+                      <Input
+                        value={businessForm.businessName}
+                        onChange={(e) => setBusinessForm(prev => ({ ...prev, businessName: e.target.value }))}
+                        placeholder="PREGA SQUAD"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>{t("common.email")}</Label>
+                      <Input
+                        type="email"
+                        value={businessForm.email || ""}
+                        onChange={(e) => setBusinessForm(prev => ({ ...prev, email: e.target.value }))}
+                        placeholder="contact@example.com"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>{t("common.phone")}</Label>
+                      <Input
+                        value={businessForm.phone || ""}
+                        onChange={(e) => setBusinessForm(prev => ({ ...prev, phone: e.target.value }))}
+                        placeholder="+212 6XX XXX XXX"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label>{t("admin.address")}</Label>
+                      <Input
+                        value={businessForm.address || ""}
+                        onChange={(e) => setBusinessForm(prev => ({ ...prev, address: e.target.value }))}
+                        placeholder={t("admin.addressPlaceholder")}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="border-t pt-4">
+                    <h3 className="font-medium mb-4 flex items-center gap-2">
+                      <Clock className="w-4 h-4" />
+                      {t("admin.workingHours")}
+                    </h3>
+                    <div className="grid gap-4 md:grid-cols-2">
+                      <div className="space-y-2">
+                        <Label>{t("admin.openingTime")}</Label>
+                        <Input
+                          type="time"
+                          value={businessForm.openingTime}
+                          onChange={(e) => setBusinessForm(prev => ({ ...prev, openingTime: e.target.value }))}
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <Label>{t("admin.closingTime")}</Label>
+                        <Input
+                          type="time"
+                          value={businessForm.closingTime}
+                          onChange={(e) => setBusinessForm(prev => ({ ...prev, closingTime: e.target.value }))}
+                        />
+                      </div>
+                    </div>
+                    <div className="mt-4 space-y-2">
+                      <Label>{t("admin.workingDays")}</Label>
+                      <div className="flex flex-wrap gap-2">
+                        {DAYS_OF_WEEK.map(day => (
+                          <div
+                            key={day.value}
+                            className="flex items-center space-x-2"
+                          >
+                            <Checkbox
+                              id={`day-${day.value}`}
+                              checked={businessForm.workingDays?.includes(day.value) || false}
+                              onCheckedChange={() => toggleWorkingDay(day.value)}
+                            />
+                            <label
+                              htmlFor={`day-${day.value}`}
+                              className="text-sm cursor-pointer"
+                            >
+                              {t(`days.${day.label}`)}
+                            </label>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="border-t pt-4">
+                    <h3 className="font-medium mb-4">{t("admin.currency")}</h3>
+                    <div className="grid gap-4 md:grid-cols-2">
+                      <div className="space-y-2">
+                        <Label>{t("admin.currencyCode")}</Label>
+                        <Input
+                          value={businessForm.currency}
+                          onChange={(e) => setBusinessForm(prev => ({ ...prev, currency: e.target.value }))}
+                          placeholder="MAD"
+                          maxLength={5}
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <Label>{t("admin.currencySymbol")}</Label>
+                        <Input
+                          value={businessForm.currencySymbol}
+                          onChange={(e) => setBusinessForm(prev => ({ ...prev, currencySymbol: e.target.value }))}
+                          placeholder="DH"
+                          maxLength={5}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <Button type="submit" className="gap-2" disabled={businessMutation.isPending}>
+                    <Save className="w-4 h-4" />
+                    {t("common.save")}
+                  </Button>
+                </form>
+              )}
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="users" className="space-y-4 mt-4">
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between">
+              <div>
+                <CardTitle>{t("admin.userManagement")}</CardTitle>
+                <CardDescription>{t("admin.userManagementDesc")}</CardDescription>
+              </div>
+              <Dialog open={isDialogOpen} onOpenChange={(open) => {
+                setIsDialogOpen(open);
+                if (!open) {
+                  setEditingRole(null);
+                  resetForm();
+                }
+              }}>
+                <DialogTrigger asChild>
+                  <Button className="gap-2">
+                    <UserPlus className="w-4 h-4" />
+                    {t("admin.addUser")}
+                  </Button>
+                </DialogTrigger>
+                <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
+                  <DialogHeader>
+                    <DialogTitle>
+                      {editingRole ? t("admin.editUser") : t("admin.addUser")}
+                    </DialogTitle>
+                  </DialogHeader>
+                  <form onSubmit={handleSubmit} className="space-y-4">
+                    <div className="grid gap-4 md:grid-cols-2">
+                      <div className="space-y-2">
+                        <Label>{t("common.name")}</Label>
+                        <Input
+                          value={formData.name}
+                          onChange={(e) => setFormData(prev => ({ ...prev, name: e.target.value }))}
+                          placeholder={t("admin.namePlaceholder")}
+                          required
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <Label>{t("admin.role")}</Label>
+                        <Select
+                          value={formData.role}
+                          onValueChange={(value) => setFormData(prev => ({ ...prev, role: value }))}
+                        >
+                          <SelectTrigger>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="owner">{t("admin.owner")}</SelectItem>
+                            <SelectItem value="manager">{t("admin.manager")}</SelectItem>
+                            <SelectItem value="receptionist">{t("admin.receptionist")}</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    </div>
+                    <div className="space-y-2">
+                      <Label>{t("admin.pin")} ({t("services.optional")})</Label>
+                      <Input
+                        type="password"
+                        value={formData.pin}
+                        onChange={(e) => setFormData(prev => ({ ...prev, pin: e.target.value }))}
+                        placeholder="****"
+                        maxLength={10}
+                      />
+                      <p className="text-xs text-muted-foreground">{t("admin.pinDesc")}</p>
+                    </div>
+                    
+                    <div className="space-y-3 border-t pt-4">
+                      <div className="flex items-center justify-between">
+                        <Label className="text-base font-semibold">{t("admin.permissions")}</Label>
+                        <div className="flex gap-2">
+                          <Button type="button" variant="outline" size="sm" onClick={selectAllPermissions}>
+                            {t("admin.selectAll")}
+                          </Button>
+                          <Button type="button" variant="outline" size="sm" onClick={clearAllPermissions}>
+                            {t("admin.clearAll")}
+                          </Button>
+                        </div>
+                      </div>
+                      <p className="text-sm text-muted-foreground">{t("admin.permissionsDesc")}</p>
+                      <div className="grid gap-2 md:grid-cols-2">
+                        {ALL_PERMISSIONS.map((perm) => (
+                          <label
+                            key={perm.key}
+                            htmlFor={`perm-${perm.key}`}
+                            className="flex items-center space-x-2 p-2 border rounded-lg hover:bg-muted/50 cursor-pointer"
+                          >
+                            <Checkbox
+                              id={`perm-${perm.key}`}
+                              checked={formData.permissions.includes(perm.key)}
+                              onCheckedChange={() => togglePermission(perm.key)}
+                            />
+                            <span className="text-sm flex-1">
+                              {t(perm.labelKey, perm.key.replace(/_/g, ' '))}
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    <Button type="submit" className="w-full" disabled={createMutation.isPending || updateMutation.isPending}>
+                      {editingRole ? t("common.save") : t("common.add")}
+                    </Button>
+                  </form>
+                </DialogContent>
+              </Dialog>
+            </CardHeader>
+            <CardContent>
+              {isLoading ? (
+                <p className="text-center py-4 text-muted-foreground">{t("common.loading")}</p>
+              ) : adminRoles.length === 0 ? (
+                <p className="text-center py-4 text-muted-foreground">{t("admin.noUsers")}</p>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{t("common.name")}</TableHead>
+                      <TableHead>{t("admin.role")}</TableHead>
+                      <TableHead>{t("admin.permissions")}</TableHead>
+                      <TableHead>{t("admin.pin")}</TableHead>
+                      <TableHead className="text-right">{t("common.actions")}</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {adminRoles.map((role) => (
+                      <TableRow key={role.id}>
+                        <TableCell className="font-medium">{role.name}</TableCell>
+                        <TableCell>
+                          <Badge className={`${ROLE_LABELS[role.role]?.color || "bg-gray-500"} text-white`}>
+                            {t(`admin.${role.role}`)}
+                          </Badge>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="outline" className="font-normal">
+                            {role.permissions?.length || 0} / {ALL_PERMISSIONS.length}
+                          </Badge>
+                        </TableCell>
+                        <TableCell>
+                          {role.pin ? "••••" : <span className="text-muted-foreground">-</span>}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <div className="flex justify-end gap-2">
+                            <Button size="icon" variant="ghost" onClick={() => handleEdit(role)}>
+                              <Edit className="w-4 h-4" />
+                            </Button>
+                            <Button 
+                              size="icon" 
+                              variant="ghost" 
+                              className="text-destructive hover:text-destructive"
+                              onClick={() => {
+                                if (confirm(t("admin.deleteConfirm"))) {
+                                  deleteMutation.mutate(role.id);
+                                }
+                              }}
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>{t("admin.rolePermissions")}</CardTitle>
+              <CardDescription>{t("admin.rolePermissionsDesc")}</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="grid gap-4 md:grid-cols-3">
+                <div className="p-4 border rounded-lg space-y-2">
+                  <div className="flex items-center gap-2">
+                    <Badge className="bg-red-500 text-white">{t("admin.owner")}</Badge>
+                  </div>
+                  <p className="text-sm text-muted-foreground">{t("admin.ownerDesc")}</p>
+                </div>
+                <div className="p-4 border rounded-lg space-y-2">
+                  <div className="flex items-center gap-2">
+                    <Badge className="bg-blue-500 text-white">{t("admin.manager")}</Badge>
+                  </div>
+                  <p className="text-sm text-muted-foreground">{t("admin.managerDesc")}</p>
+                </div>
+                <div className="p-4 border rounded-lg space-y-2">
+                  <div className="flex items-center gap-2">
+                    <Badge className="bg-green-500 text-white">{t("admin.receptionist")}</Badge>
+                  </div>
+                  <p className="text-sm text-muted-foreground">{t("admin.receptionistDesc")}</p>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="export" className="space-y-4 mt-4">
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <FileSpreadsheet className="w-5 h-5" />
+                {t("admin.exportData")}
+              </CardTitle>
+              <CardDescription>{t("admin.exportDataDesc")}</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {exportOptions.map(({ key, icon: Icon, label }) => (
+                  <Button
+                    key={key}
+                    variant="outline"
+                    className="h-auto py-4 flex flex-col items-center gap-2"
+                    onClick={() => handleExport(key)}
+                  >
+                    <Icon className="w-6 h-6" />
+                    <span>{label}</span>
+                  </Button>
+                ))}
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>{t("admin.backupInfo")}</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <p className="text-muted-foreground">{t("admin.backupInfoDesc")}</p>
+            </CardContent>
+          </Card>
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}
